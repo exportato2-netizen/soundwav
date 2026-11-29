@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import random
 import re
 import shutil
 import threading
@@ -11,14 +12,39 @@ from urllib.parse import urlparse
 
 import privacy_patch as privacy
 
-VERSION = "1.4"
+VERSION = "1.5"
+
+# Fragmentos simultaneos DENTRO de una pista (solo aplica a fuentes HLS).
 FRAGMENTS = 8
+# Pistas descargadas EN PARALELO (reparto por playlist_items). SoundCloud puede
+# limitar por tasa, por eso un valor conservador es mas fiable que uno alto.
+MAX_WORKERS = 3
+# Pasadas de recuperacion para reintentar solo las pistas que quedaron sin WAV.
+RECOVERY_PASSES = 2
+# Backoff exponencial para reintentos de red (segundos).
+RETRY_BASE = 2.0
+RETRY_CAP = 30.0
+# Pausa entre peticiones: suave en modo normal, mas amplia al recuperar.
+PER_REQUEST_SLEEP = 0.25
+RECOVERY_REQUEST_SLEEP = 1.0
+SOCKET_TIMEOUT = 25
+
 _ORIG_CONVERT = None
 _ORIG_RESET = None
 _ORIG_SNAPSHOT = None
 _ORIG_POST = None
 _START = threading.Lock()
 _ANSI_RE = re.compile(r"\x1B(?:\[[0-?]*[ -/]*[@-~]|[@-_])")
+
+
+def _retry_sleep(n: int) -> float:
+    """Backoff exponencial con jitter para reintentos de red/extractor."""
+    try:
+        attempt = max(0, int(n) - 1)
+    except (TypeError, ValueError):
+        attempt = 0
+    delay = min(RETRY_BASE * (2 ** attempt), RETRY_CAP)
+    return delay + random.uniform(0.0, min(1.0, delay * 0.25))
 
 
 def wav_bits(p: Path) -> int | None:
@@ -178,7 +204,8 @@ class CleanLogger:
         if "HTTP Error 403" in text or "403: Forbidden" in text:
             self.app.STATE.log(
                 "SoundCloud rechazo temporalmente una fuente de esta pista "
-                "(HTTP 403). Se omite esa pista y la playlist continua."
+                "(HTTP 403). Se reintentara y, si persiste, se omite y la "
+                "playlist continua."
             )
         self.app.STATE.log(f"Error: {text}")
 
@@ -192,9 +219,12 @@ def patch_state(app: Any) -> None:
         self.skipped = 0
         self.speed_text = "--"
         self.eta_text = "--"
-        self._last_b = 0
-        self._last_t = time.monotonic()
-        self._ema = 0.0
+        # Progreso por hilo de descarga (clave: id de hilo).
+        self._shards = {}
+        # Muestreo de tamaño de pista para estimar el ETA del total.
+        self._bytes_sum = 0.0
+        self._tracks_sampled = 0
+        self._workers = 1
 
     def reset(self: Any) -> None:
         _ORIG_RESET(self)
@@ -204,20 +234,67 @@ def patch_state(app: Any) -> None:
     def snapshot(self: Any) -> dict[str, Any]:
         d = _ORIG_SNAPSHOT(self)
         with self.lock:
+            active = sum(
+                1
+                for sh in getattr(self, "_shards", {}).values()
+                if sh.get("total", 0) > 0
+            )
             d.update(
                 skipped=getattr(self, "skipped", 0),
                 speed_text=getattr(self, "speed_text", "--"),
                 eta_text=getattr(self, "eta_text", "--"),
+                workers=getattr(self, "_workers", 1),
+                active=active,
             )
         return d
 
     app.JobState.reset = reset
     app.JobState.snapshot = snapshot
 
-    # Inicializa solo los campos añadidos por v1.4. No llama reset() aquí:
+    # Inicializa solo los campos añadidos por v1.4+. No llama reset() aquí:
     # hacerlo pondría el estado en "starting" antes de una descarga real.
     with app.STATE.lock:
         _extras(app.STATE)
+
+
+def _recompute(state: Any) -> None:
+    """Recalcula porcentaje, velocidad y ETA agregando todos los hilos.
+
+    Debe llamarse con state.lock tomado.
+    """
+    shards = list(state._shards.values())
+    agg_speed = sum(sh["ema"] for sh in shards if sh["ema"] > 0)
+
+    active_frac = 0.0
+    inflight_count = 0
+    inflight_remaining = 0.0
+    for sh in shards:
+        tot = sh.get("total", 0)
+        if tot > 0:
+            inflight_count += 1
+            frac = sh["b"] / tot
+            active_frac += frac if frac < 1.0 else 1.0
+            inflight_remaining += max(tot - sh["b"], 0)
+
+    done = state.completed + getattr(state, "skipped", 0) + state.failed
+    if isinstance(state.total, int) and state.total > 0:
+        total = state.total
+    else:
+        total = max(done + inflight_count, 1)
+
+    state.percent = max(0.0, min(100.0, 100.0 * (done + active_frac) / total))
+    state.speed_text = rate(agg_speed)
+
+    avg = (state._bytes_sum / state._tracks_sampled) if state._tracks_sampled else 0.0
+    if agg_speed > 0 and (avg > 0 or inflight_remaining > 0):
+        not_started = max(0.0, total - done - inflight_count)
+        est_bytes = not_started * avg + inflight_remaining
+        state.eta_text = eta(est_bytes / agg_speed)
+    else:
+        state.eta_text = "--"
+
+    state.speed = state.speed_text
+    state.eta = state.eta_text
 
 
 def progress(state: Any, d: dict[str, Any]) -> None:
@@ -229,41 +306,79 @@ def progress(state: Any, d: dict[str, Any]) -> None:
     except Exception:
         s = 0.0
 
+    tid = threading.get_ident()
     with state.lock:
-        if s <= 0 and b >= state._last_b and now > state._last_t:
-            s = (b - state._last_b) / (now - state._last_t)
+        sh = state._shards.get(tid)
+        if sh is None:
+            sh = {"b": 0, "total": 0, "t": now, "ema": 0.0}
+            state._shards[tid] = sh
+        if s <= 0 and b >= sh["b"] and now > sh["t"]:
+            s = (b - sh["b"]) / (now - sh["t"])
         if s > 0:
-            state._ema = s if state._ema <= 0 else state._ema * 0.72 + s * 0.28
-        state._last_b = b
-        state._last_t = now
-        if total > 0:
-            state.percent = max(0.0, min(100.0, b * 100 / total))
-        state.speed_text = rate(state._ema)
-        remain = (
-            (total - b) / state._ema
-            if total > b and state._ema > 0
-            else d.get("eta")
-        )
-        try:
-            remain = float(remain) if remain is not None else None
-        except Exception:
-            remain = None
-        state.eta_text = eta(remain)
-        state.speed = state.speed_text
-        state.eta = state.eta_text
+            sh["ema"] = s if sh["ema"] <= 0 else sh["ema"] * 0.72 + s * 0.28
+        sh["b"] = b
+        sh["t"] = now
+        sh["total"] = total
+        _recompute(state)
+
+
+def _shard_finished(state: Any) -> None:
+    """Cierra la pista en curso de este hilo y muestrea su tamaño para el ETA."""
+    tid = threading.get_ident()
+    with state.lock:
+        sh = state._shards.get(tid)
+        if sh and sh.get("total", 0) > 0:
+            state._bytes_sum += sh["total"]
+            state._tracks_sampled += 1
+        state._shards[tid] = {"b": 0, "total": 0, "t": time.monotonic(), "ema": 0.0}
+        _recompute(state)
 
 
 def _infer_failed(state: Any) -> int:
+    """Pistas que aun faltan por producir. No muta el estado: una pista que
+
+    fallo y luego se recupero deja de contar como fallida.
+    """
     with state.lock:
         total = state.total
         completed = state.completed
         skipped = getattr(state, "skipped", 0)
-        failed = state.failed
         if isinstance(total, int) and total >= 0:
-            missing = max(0, total - completed - skipped)
-            failed = max(failed, missing)
-            state.failed = failed
-        return failed
+            return max(0, total - completed - skipped)
+        return state.failed
+
+
+def _probe_total(app: Any, url: str) -> int | None:
+    """Cuenta las pistas sin descargarlas, para repartir el paralelismo y el ETA."""
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": "in_playlist",
+        "skip_download": True,
+        "ignoreerrors": True,
+        "socket_timeout": SOCKET_TIMEOUT,
+        "cachedir": False,
+        "extractor_args": {
+            "soundcloud": {"formats": ["http_aac", "http_opus", "http_mp3"]}
+        },
+    }
+    try:
+        with app.yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception:
+        return None
+    if not isinstance(info, dict):
+        return None
+    entries = info.get("entries")
+    if entries is None:
+        return 1
+    n = info.get("playlist_count")
+    if isinstance(n, int) and n > 0:
+        return n
+    try:
+        return sum(1 for _ in entries) or None
+    except Exception:
+        return None
 
 
 def run(
@@ -284,12 +399,17 @@ def run(
         app.DOWNLOAD_ROOT.mkdir(parents=True, exist_ok=True)
         privacy.SESSION_TEMP_ROOT.mkdir(parents=True, exist_ok=True)
         skipped: set[str] = set()
+        # En las pasadas de recuperacion no contamos como "ya existente" lo que
+        # esta app acaba de descargar; solo lo verdaderamente preexistente del
+        # paso principal debe sumar a "ya existentes".
+        recovering = [False]
 
         def mf(info: dict[str, Any], *, incomplete: bool) -> str | None:
             n = info.get("playlist_count") or info.get("n_entries")
             if isinstance(n, int):
                 with app.STATE.lock:
-                    app.STATE.total = n
+                    if not (isinstance(app.STATE.total, int) and app.STATE.total >= n):
+                        app.STATE.total = n
 
             if force or incomplete:
                 return None
@@ -298,11 +418,18 @@ def run(
             if not (p.exists() and clean_wav(p, bits)):
                 return None
 
+            if recovering[0]:
+                return "El WAV limpio ya existe"
+
             key = str(info.get("id") or p)
-            if key not in skipped:
-                skipped.add(key)
-                with app.STATE.lock:
+            with app.STATE.lock:
+                if key not in skipped:
+                    skipped.add(key)
                     app.STATE.skipped += 1
+                    new_skip = True
+                else:
+                    new_skip = False
+            if new_skip:
                 app.STATE.log(f"Ya existe WAV limpio; se omite: {p.name}")
             return "El WAV limpio ya existe"
 
@@ -315,16 +442,22 @@ def run(
             n = info.get("playlist_count") or info.get("n_entries")
             if isinstance(n, int):
                 with app.STATE.lock:
-                    app.STATE.total = n
+                    if not (isinstance(app.STATE.total, int) and app.STATE.total >= n):
+                        app.STATE.total = n
 
-            if d.get("status") == "downloading":
+            status = d.get("status")
+            if status == "downloading":
                 progress(app.STATE, d)
                 with app.STATE.lock:
                     app.STATE.status = "downloading"
-                    app.STATE.message = "Descargando la mejor fuente disponible..."
+                    workers = getattr(app.STATE, "_workers", 1)
+                    app.STATE.message = (
+                        f"Descargando {workers} pistas en paralelo..."
+                        if workers > 1
+                        else "Descargando la mejor fuente disponible..."
+                    )
                     app.STATE.current_title = title
-
-            elif d.get("status") == "finished":
+            elif status == "finished":
                 parts = [
                     str(x)
                     for x in (
@@ -340,60 +473,84 @@ def run(
                     parts.append(f"{info['asr']} Hz")
                 if parts:
                     app.STATE.log("Fuente seleccionada: " + " | ".join(parts))
+                _shard_finished(app.STATE)
                 with app.STATE.lock:
                     app.STATE.status = "converting"
                     app.STATE.message = "Creando WAV limpio..."
                     app.STATE.current_title = title
-                    app.STATE.percent = 100.0
 
-        opts: dict[str, Any] = {
-            "format": "bestaudio/best",
-            "outtmpl": str(
-                privacy.SESSION_TEMP_ROOT / "%(playlist_index|0)03d-%(id)s.%(ext)s"
-            ),
-            "yesplaylist": True,
-            "noplaylist": False,
-            "ignoreerrors": True,
-            "continuedl": True,
-            "overwrites": bool(force),
-            "windowsfilenames": True,
-            "trim_file_name": 120,
-            "retries": 5,
-            "fragment_retries": 5,
-            "extractor_retries": 3,
-            "file_access_retries": 3,
-            "socket_timeout": 20,
-            "concurrent_fragment_downloads": FRAGMENTS,
-            "sleep_interval_requests": 0,
-            "progress_hooks": [hook],
-            "match_filter": mf,
-            "logger": CleanLogger(app),
-            "quiet": False,
-            "no_warnings": False,
-            "noprogress": True,
-            "writethumbnail": False,
-            "writeinfojson": False,
-            "writedescription": False,
-            "writesubtitles": False,
-            "writeautomaticsub": False,
-            "xattrs": False,
-            "updatetime": False,
-            "cachedir": False,
-            "postprocessors": [],
-            # SoundCloud puede devolver 403 al resolver una variante HLS concreta
-            # aunque la misma pista tenga una fuente HTTP publica utilizable.
-            # Pedimos HTTP AAC/Opus/MP3; los formatos "Original" siguen siendo
-            # extraidos por yt-dlp cuando SoundCloud los ofrece.
-            "extractor_args": {
-                "soundcloud": {
-                    "formats": ["http_aac", "http_opus", "http_mp3"],
-                }
-            },
-        }
+        def build_opts(playlist_items: str | None, workers: int, gentle: bool) -> dict[str, Any]:
+            frags = FRAGMENTS if workers <= 1 else max(1, FRAGMENTS // workers)
+            opts: dict[str, Any] = {
+                "format": "bestaudio/best",
+                "outtmpl": str(
+                    privacy.SESSION_TEMP_ROOT / "%(playlist_index|0)03d-%(id)s.%(ext)s"
+                ),
+                "yesplaylist": True,
+                "noplaylist": False,
+                "ignoreerrors": True,
+                "continuedl": True,
+                # En la recuperacion nunca forzamos: el filtro deja pasar solo lo
+                # que aun no tiene WAV limpio, asi reintenta unicamente lo fallido.
+                "overwrites": bool(force) and not gentle,
+                "windowsfilenames": True,
+                "trim_file_name": 120,
+                "retries": 10,
+                "fragment_retries": 10,
+                "extractor_retries": 4,
+                "file_access_retries": 5,
+                "retry_sleep_functions": {
+                    "http": _retry_sleep,
+                    "fragment": _retry_sleep,
+                    "extractor": _retry_sleep,
+                    "file_access": _retry_sleep,
+                },
+                "socket_timeout": SOCKET_TIMEOUT,
+                "concurrent_fragment_downloads": frags,
+                "sleep_interval_requests": (
+                    RECOVERY_REQUEST_SLEEP if gentle else PER_REQUEST_SLEEP
+                ),
+                "progress_hooks": [hook],
+                "match_filter": mf,
+                "logger": CleanLogger(app),
+                "quiet": False,
+                "no_warnings": False,
+                "noprogress": True,
+                "writethumbnail": False,
+                "writeinfojson": False,
+                "writedescription": False,
+                "writesubtitles": False,
+                "writeautomaticsub": False,
+                "xattrs": False,
+                "updatetime": False,
+                "cachedir": False,
+                "postprocessors": [],
+                # SoundCloud puede devolver 403 al resolver una variante HLS
+                # concreta aunque la misma pista tenga una fuente HTTP publica.
+                # Pedimos HTTP AAC/Opus/MP3; "Original" sigue extrayendose
+                # cuando SoundCloud lo ofrece.
+                "extractor_args": {
+                    "soundcloud": {
+                        "formats": ["http_aac", "http_opus", "http_mp3"],
+                    }
+                },
+            }
+            if playlist_items:
+                opts["playlist_items"] = playlist_items
+            return opts
+
+        def download_once(playlist_items: str | None, workers: int, gentle: bool) -> Any:
+            opts = build_opts(playlist_items, workers, gentle)
+            with app.yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.add_post_processor(
+                    privacy.CleanWavPostProcessor(ydl, bits, overwrite=opts["overwrites"]),
+                    when="post_process",
+                )
+                return ydl.download([url])
 
         app.STATE.log(
-            f"WAV PCM {bits} bits; hasta {FRAGMENTS} fragmentos simultaneos "
-            "cuando el protocolo lo permite"
+            f"WAV PCM {bits} bits; hasta {FRAGMENTS} fragmentos simultaneos por "
+            "pista cuando el protocolo lo permite"
         )
         app.STATE.log(
             "SoundCloud: se priorizan fuentes HTTP publicas estables; "
@@ -404,15 +561,86 @@ def run(
             "esta limpio y coincide en profundidad"
         )
 
-        with app.yt_dlp.YoutubeDL(opts) as ydl:
-            ydl.add_post_processor(
-                privacy.CleanWavPostProcessor(ydl, bits, overwrite=force),
-                when="post_process",
+        # --- Conteo previo para repartir el paralelismo ---
+        total = _probe_total(app, url)
+        if isinstance(total, int) and total > 0:
+            with app.STATE.lock:
+                app.STATE.total = total
+            app.STATE.log(f"Pistas detectadas: {total}")
+
+        workers = 1
+        if isinstance(total, int) and total > 1:
+            workers = min(MAX_WORKERS, total)
+        with app.STATE.lock:
+            app.STATE._workers = workers
+
+        # --- Descarga principal ---
+        if workers > 1 and isinstance(total, int):
+            app.STATE.log(
+                f"Descargando hasta {workers} pistas en paralelo "
+                f"({max(1, FRAGMENTS // workers)} fragmentos por pista)"
             )
-            result = ydl.download([url])
+            shards = [
+                ",".join(str(k) for k in range(i + 1, total + 1, workers))
+                for i in range(workers)
+            ]
+            shards = [s for s in shards if s]
+            threads: list[threading.Thread] = []
+
+            def worker(items: str) -> None:
+                try:
+                    download_once(items, workers, gentle=False)
+                except app.yt_dlp.utils.DownloadCancelled:
+                    pass
+                except Exception as exc:  # noqa: BLE001 - se refleja en el log/UI
+                    with app.STATE.lock:
+                        app.STATE.had_download_errors = True
+                    app.STATE.log(f"Error en un hilo de descarga: {_plain_log(exc)}")
+
+            for items in shards:
+                t = threading.Thread(
+                    target=worker, args=(items,), daemon=True, name="soundwav-shard"
+                )
+                t.start()
+                threads.append(t)
+            for t in threads:
+                t.join()
+            result: Any = 0
+        else:
+            result = download_once(None, 1, gentle=False)
+
+        # --- Pasadas de recuperacion: reintentan solo lo que falta ---
+        recovering[0] = True
+        passes = 0
+        while not app.STATE.cancel_requested and passes < RECOVERY_PASSES:
+            failed = _infer_failed(app.STATE)
+            if failed <= 0:
+                break
+            passes += 1
+            before = app.STATE.completed
+            app.STATE.log(
+                f"Reintentando {failed} pista(s) sin WAV (pasada {passes} de "
+                f"{RECOVERY_PASSES})..."
+            )
+            with app.STATE.lock:
+                app.STATE._workers = 1
+                app.STATE.message = f"Reintentando {failed} pista(s) fallida(s)..."
+            try:
+                download_once(None, 1, gentle=True)
+            except app.yt_dlp.utils.DownloadCancelled:
+                break
+            except Exception as exc:  # noqa: BLE001
+                app.STATE.log(f"Error en el reintento: {_plain_log(exc)}")
+                break
+            if app.STATE.completed <= before:
+                # Sin progreso: las pistas restantes no son recuperables ahora.
+                break
 
         failed = _infer_failed(app.STATE)
         with app.STATE.lock:
+            # Reconcilia el contador con lo realmente ausente al terminar, para
+            # que la UI (que lee state.failed) coincida con el mensaje final.
+            app.STATE.failed = failed
             app.STATE.current_title = ""
             app.STATE.eta_text = "0 s"
             app.STATE.eta = "0 s"
@@ -425,7 +653,7 @@ def run(
             ) and app.STATE.completed == 0 and not app.STATE.skipped:
                 app.STATE.status = "error"
                 app.STATE.message = (
-                    f"No se pudo completar ninguna pista"
+                    "No se pudo completar ninguna pista"
                     + (f"; {failed} fallaron" if failed else "")
                 )
             else:
