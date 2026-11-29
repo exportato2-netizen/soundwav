@@ -358,9 +358,6 @@ def _probe_total(app: Any, url: str) -> int | None:
         "ignoreerrors": True,
         "socket_timeout": SOCKET_TIMEOUT,
         "cachedir": False,
-        "extractor_args": {
-            "soundcloud": {"formats": ["http_aac", "http_opus", "http_mp3"]}
-        },
     }
     try:
         with app.yt_dlp.YoutubeDL(opts) as ydl:
@@ -482,7 +479,12 @@ def run(
         def build_opts(playlist_items: str | None, workers: int, gentle: bool) -> dict[str, Any]:
             frags = FRAGMENTS if workers <= 1 else max(1, FRAGMENTS // workers)
             opts: dict[str, Any] = {
-                "format": "bestaudio/best",
+                # Preferimos una fuente HTTP progresiva (mas estable, evita
+                # algunos 403 de variantes HLS), pero caemos a cualquier audio
+                # disponible (SoundCloud sirve muchas pistas solo por HLS) y
+                # finalmente a "best". Nunca restringimos los formatos del
+                # extractor: hacerlo dejaba pistas sin ningun formato.
+                "format": "bestaudio[protocol^=http]/bestaudio/best",
                 "outtmpl": str(
                     privacy.SESSION_TEMP_ROOT / "%(playlist_index|0)03d-%(id)s.%(ext)s"
                 ),
@@ -525,15 +527,6 @@ def run(
                 "updatetime": False,
                 "cachedir": False,
                 "postprocessors": [],
-                # SoundCloud puede devolver 403 al resolver una variante HLS
-                # concreta aunque la misma pista tenga una fuente HTTP publica.
-                # Pedimos HTTP AAC/Opus/MP3; "Original" sigue extrayendose
-                # cuando SoundCloud lo ofrece.
-                "extractor_args": {
-                    "soundcloud": {
-                        "formats": ["http_aac", "http_opus", "http_mp3"],
-                    }
-                },
             }
             if playlist_items:
                 opts["playlist_items"] = playlist_items
@@ -553,8 +546,8 @@ def run(
             "pista cuando el protocolo lo permite"
         )
         app.STATE.log(
-            "SoundCloud: se priorizan fuentes HTTP publicas estables; "
-            "Original sigue disponible si SoundCloud lo ofrece."
+            "SoundCloud: se prefiere una fuente HTTP progresiva estable y se "
+            "cae a HLS u otra disponible si es lo unico que ofrece la pista."
         )
         app.STATE.log(
             "Chequeo por archivo real: solo se omite si el WAV esperado existe, "
