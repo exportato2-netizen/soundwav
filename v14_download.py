@@ -210,6 +210,36 @@ class CleanLogger:
         self.app.STATE.log(f"Error: {text}")
 
 
+class SafePublishPostProcessor(privacy.CleanWavPostProcessor):
+    """Publica el WAV limpio en la carpeta de musica y evita que el paso
+
+    interno de movimiento de yt-dlp (MoveFiles) relocalice —y luego la limpieza
+    de temporales borre— el archivo ya publicado.
+
+    El convert_to_wav_clean base ya deja el WAV final en DOWNLOAD_ROOT y pone
+    info['filepath'] apuntando ahi. El problema es que yt-dlp, con outtmpl en el
+    temporal, mueve ese filepath de vuelta al temporal y al terminar el temporal
+    se elimina. Aqui devolvemos a yt-dlp una ruta DENTRO del temporal (el propio
+    archivo fuente), de modo que su movimiento/limpieza nunca toca el WAV de
+    musica; los restos del temporal se borran igual al finalizar.
+    """
+
+    def run(self, info: dict[str, Any]) -> tuple[list[str], dict[str, Any]]:
+        app = privacy.app
+        src = app.safe_text(info.get("filepath") or info.get("_filename"))
+        if not src:
+            src = app.safe_text(self._downloader.prepare_filename(info))
+        files_to_delete, out = super().run(info)
+        # Si la conversion fallo, super().run ya habria lanzado. Aqui el WAV ya
+        # esta publicado y verificado en DOWNLOAD_ROOT: ocultamos esa ruta a
+        # yt-dlp para que no la mueva. No pedimos borrar el fuente (lo hara la
+        # limpieza del temporal), asi su MoveFiles opera solo dentro del temp.
+        if src:
+            out["filepath"] = src
+            out["_filename"] = src
+        return [], out
+
+
 def patch_state(app: Any) -> None:
     global _ORIG_RESET, _ORIG_SNAPSHOT
     _ORIG_RESET = app.JobState.reset
@@ -536,7 +566,7 @@ def run(
             opts = build_opts(playlist_items, workers, gentle)
             with app.yt_dlp.YoutubeDL(opts) as ydl:
                 ydl.add_post_processor(
-                    privacy.CleanWavPostProcessor(ydl, bits, overwrite=opts["overwrites"]),
+                    SafePublishPostProcessor(ydl, bits, overwrite=opts["overwrites"]),
                     when="post_process",
                 )
                 return ydl.download([url])
