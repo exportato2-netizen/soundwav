@@ -10,6 +10,34 @@ Después de descargar el ZIP: descomprímelo por completo y ejecuta **`launcher.
 
 ---
 
+## Versión 1.5
+
+La v1.5 reescribe el motor de descarga para ganar velocidad y fiabilidad, sin cambiar las garantías de limpieza del WAV ni la seguridad de la interfaz local.
+
+### Descargas en paralelo
+
+Antes la playlist se descargaba pista por pista. Ahora Soundwav descarga **varias pistas a la vez** (3 de forma predeterminada, configurable en la constante `MAX_WORKERS`), repartiendo la lista entre varios trabajadores mediante `playlist_items`.
+
+- Cada trabajador es una descarga de playlist normal, así que **los nombres, las carpetas, el chequeo de archivos ya existentes y los metadatos no cambian**.
+- Los fragmentos simultáneos por pista (hasta `FRAGMENTS`, 8) se reparten entre los trabajadores para no saturar la conexión.
+- El valor por defecto es conservador a propósito: SoundCloud puede limitar por tasa (HTTP 403) si se le piden demasiadas descargas a la vez.
+
+### Reintentos y recuperación
+
+- Los reintentos de red usan **retroceso exponencial con jitter** (http, fragmentos, extractor y acceso a archivos), en lugar de un reintento plano.
+- El ritmo de solicitudes es más suave para reducir los rechazos 403 por límite de tasa.
+- Al terminar, si quedaron pistas sin su WAV limpio, Soundwav ejecuta una o más **pasadas de recuperación** que reintentan únicamente esas pistas (las ya descargadas se omiten).
+- Una pista que falla y luego se recupera **deja de contar como fallida**; el conteo final refleja solo lo que realmente no se pudo producir.
+
+### Progreso agregado
+
+Con varias descargas en curso, los indicadores se calculan sumando todos los trabajadores:
+
+- porcentaje por pistas completadas más la fracción de las que están en curso;
+- velocidad total sumando los hilos activos;
+- tiempo restante estimado a nivel de playlist;
+- conteo de pistas nuevas, ya existentes y fallidas.
+
 ## Versión 1.4
 
 La v1.4 refuerza el comportamiento de la aplicación en siete áreas: una sola ventana, cierre coordinado, detección de archivos ya existentes, visualización de progreso, mejor uso de ancho de banda, limpieza estricta del WAV y una descarga visible desde GitHub.
@@ -73,7 +101,7 @@ Los indicadores principales usan separadores y textos simples para reducir probl
 
 Soundwav sigue pidiendo a `yt-dlp` la **mejor fuente de audio disponible** con `bestaudio/best`. El extractor de SoundCloud da prioridad al formato Original cuando SoundCloud lo ofrece y la sesión tiene acceso.
 
-Para streams HLS/DASH, la v1.4 usa hasta **8 fragmentos simultáneos** y no añade una pausa artificial entre solicitudes. Esto puede aumentar mucho la velocidad frente al valor por defecto de un solo fragmento. En una descarga HTTP directa, la velocidad máxima sigue dependiendo del servidor/CDN y de la conexión disponible.
+Para streams HLS/DASH, Soundwav usa hasta **8 fragmentos simultáneos**. En una descarga HTTP directa, la velocidad máxima sigue dependiendo del servidor/CDN y de la conexión disponible. Desde la v1.5 la mayor ganancia en playlists viene de descargar **varias pistas en paralelo** (ver arriba), con un ritmo de solicitudes algo más suave para evitar límites de tasa.
 
 ## Uso
 
@@ -109,8 +137,8 @@ Ejecuta `ACTUALIZAR.bat`. El script llama primero a `launcher.bat --setup-only`,
 
 ## Archivos principales
 
-- `app.py`: entrada segura v1.4.
-- `v14_download.py`: progreso, chequeo de existentes, limpieza adicional y concurrencia de descarga.
+- `app.py`: entrada segura v1.5.
+- `v14_download.py`: descargas en paralelo, reintentos con retroceso, pasadas de recuperación, progreso agregado, chequeo de existentes y limpieza adicional.
 - `v14_window.py`: instancia única, ventana dedicada y cierre coordinado.
 - `privacy_patch.py`: conversión, aislamiento temporal y verificación RIFF.
 - `hardening.py`: token local y validación de `Host`.
