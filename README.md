@@ -6,8 +6,6 @@
 
 ### [⬇ DESCARGAR SOUNDWAV 1.5 PARA WINDOWS (ZIP)](https://github.com/exportato2-netizen/soundwav/archive/refs/heads/main.zip)
 
-Enlace directo a la **versión 1.5** (última de la rama `main`). Después de descargar el ZIP: descomprímelo por completo y ejecuta **`launcher.bat`**.
-
 ---
 
 ## Versión 1.5
